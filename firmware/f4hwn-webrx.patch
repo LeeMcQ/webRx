@@ -1,0 +1,271 @@
+diff --git a/App/CMakeLists.txt b/App/CMakeLists.txt
+index 36afcd8..12180ee 100644
+--- a/App/CMakeLists.txt
++++ b/App/CMakeLists.txt
+@@ -339,6 +339,7 @@ endif()
+ 
+ enable_feature(ENABLE_AGC_SHOW_DATA)
+ enable_feature(ENABLE_UART_RW_BK_REGS)
++enable_feature(ENABLE_WEBRX_REMOTE)
+ 
+ # ---- COMPILER/LINKER OPTIONS ----
+ 
+diff --git a/App/app/app.c b/App/app/app.c
+index b27777e..f096933 100644
+--- a/App/app/app.c
++++ b/App/app/app.c
+@@ -1715,11 +1715,46 @@ void CheckKeys(void)
+     }
+ #endif
+ 
++#ifdef ENABLE_WEBRX_REMOTE
++// ------------- webRx: channel select from the host -------------
++    if (gRemoteChannel != 0 && gCurrentFunction != FUNCTION_TRANSMIT && !gPttIsPressed &&
++        gScreenToDisplay == DISPLAY_MAIN && gScanStateDir == SCAN_OFF && !SCANNER_IsScanning())
++    {
++        const uint16_t ch = gRemoteChannel - 1;
++        gRemoteChannel = 0;
++        if (RADIO_CheckValidChannel(ch, false, 0))
++        {
++            const uint8_t vfo = gEeprom.TX_VFO;
++            gEeprom.MrChannel[vfo]     = ch;
++            gEeprom.ScreenChannel[vfo] = ch;
++            RADIO_ConfigureChannel(vfo, VFO_CONFIGURE_RELOAD);
++#ifdef ENABLE_FEAT_F4HWN_FULL_WATCH
++            APP_FullWatchReset();
++#endif
++            RADIO_SelectVfos();
++            RADIO_SetupRegisters(true);
++            gVFO_RSSI_bar_level[0] = 0;
++            gVFO_RSSI_bar_level[1] = 0;
++            gRequestDisplayScreen = DISPLAY_MAIN;
++            gUpdateDisplay = true;
++        }
++    }
++#endif
++
+ // -------------------- PTT ------------------------
+     const bool serialConfigInProgress = SerialConfigInProgress();
+ 
++#ifdef ENABLE_WEBRX_REMOTE
++    // Host-held PTT goes through exactly the same path as the PTT key, so TX
++    // lock, band limits and the TX timeout all apply. It drops by itself if the
++    // host stops refreshing (gRemotePtt_10ms counts down here every 10 ms).
++    const bool remotePtt = gRemotePtt_10ms != 0;
++    if (gRemotePtt_10ms) gRemotePtt_10ms--;
++#else
++    const bool remotePtt = false;
++#endif
+ #ifdef ENABLE_FEAT_F4HWN
+-    const bool isPressed = GPIO_IsPttPressed() && !serialConfigInProgress;
++    const bool isPressed = (GPIO_IsPttPressed() || remotePtt) && !serialConfigInProgress;
+ #else
+     const bool isPressed = !GPIO_CheckBit(&GPIOC->DATA, GPIOC_PIN_PTT) && !serialConfigInProgress;
+ #endif
+diff --git a/App/app/uart.c b/App/app/uart.c
+index acf001f..149beec 100644
+--- a/App/app/uart.c
++++ b/App/app/uart.c
+@@ -47,6 +47,10 @@
+ #include "misc.h"
+ #include "settings.h"
+ #include "version.h"
++#ifdef ENABLE_WEBRX_REMOTE
++    #include "radio.h"
++    #include "ui/ui.h"
++#endif
+ 
+ #ifdef ENABLE_FEAT_F4HWN_MULTIBOOT
+     #include "driver/mb_flash.h"
+@@ -732,6 +736,106 @@ static void CMD_0602_WriteBK4819Reg(const uint8_t *pBuffer)
+ }
+ #endif
+ 
++#ifdef ENABLE_WEBRX_REMOTE
++// ---- webRx remote control ----------------------------------------------
++// 0x0830 PTT: Data[0] = 0 release / 1 hold, Data[1] = hold time in 100 ms (1..10).
++//   The host must refresh before the hold time runs out, else the radio unkeys.
++//   Reply 0x0831: status (0 ok, 1 PTT one-push session mode, 2 serial programming
++//   session active, 3 not on the main screen), remote active, transmitting, 0.
++//   Never arms gSerialConfigCountDown_500ms.
++static void CMD_0830_RemotePtt(uint32_t Port, const uint8_t *pBuffer)
++{
++    const uint8_t *d = pBuffer + sizeof(Header_t);
++    struct __attribute__((__packed__)) { Header_t Header; uint8_t Status, Active, Tx, Pad; } Reply;
++    Reply.Header.ID = 0x0831;
++    Reply.Header.Size = 4;
++    Reply.Status = 0;
++    Reply.Pad = 0;
++
++    if (d[0] == 0) {
++        gRemotePtt_10ms = 0;
++    }
++#ifdef ENABLE_FEAT_F4HWN
++    else if (gSetting_set_ptt_session) {
++        gRemotePtt_10ms = 0;
++        Reply.Status = 1;
++    }
++#endif
++    else if (SerialConfigInProgress()) {
++        gRemotePtt_10ms = 0;
++        Reply.Status = 2;
++    }
++    else if (gScreenToDisplay != DISPLAY_MAIN && gCurrentFunction != FUNCTION_TRANSMIT) {
++        gRemotePtt_10ms = 0;
++        Reply.Status = 3;
++    }
++    else {
++        uint8_t t = d[1];
++        if (t == 0) t = 5;
++        if (t > 10) t = 10;
++        gRemotePtt_10ms = t * 10;
++    }
++    Reply.Active = gRemotePtt_10ms != 0;
++    Reply.Tx = gCurrentFunction == FUNCTION_TRANSMIT;
++    SendReply(Port, &Reply, sizeof(Reply));
++}
++
++// 0x0832 select memory channel: Data = channel u16 (0-based). Applied by CheckKeys
++// when the radio is idle on the main screen. Reply 0x0833: status (0 queued,
++// 1 empty/invalid channel), 0, channel u16.
++static void CMD_0832_SelectChannel(uint32_t Port, const uint8_t *pBuffer)
++{
++    const uint8_t *d = pBuffer + sizeof(Header_t);
++    const uint16_t ch = d[0] | (d[1] << 8);
++    struct __attribute__((__packed__)) { Header_t Header; uint8_t Status, Pad; uint16_t Channel; } Reply;
++    Reply.Header.ID = 0x0833;
++    Reply.Header.Size = 4;
++    Reply.Pad = 0;
++    Reply.Channel = ch;
++    if (RADIO_CheckValidChannel(ch, false, 0)) {
++        gRemoteChannel = ch + 1;
++        Reply.Status = 0;
++    } else {
++        Reply.Status = 1;
++    }
++    SendReply(Port, &Reply, sizeof(Reply));
++}
++
++// 0x0834 status. Reply 0x0835: function, TX VFO, screen channel u16, RX freq u32,
++// TX freq u32 (10 Hz units, with offset/reverse applied), RX code type, RX code,
++// TX code type, TX code, PTT session mode, screen, remote PTT active, 0.
++static void CMD_0834_Status(uint32_t Port)
++{
++    struct __attribute__((__packed__)) {
++        Header_t Header;
++        uint8_t  Function, Vfo;
++        uint16_t Channel;
++        uint32_t RxFreq, TxFreq;
++        uint8_t  RxType, RxCode, TxType, TxCode, Session, Screen, Remote, Pad;
++    } Reply;
++    Reply.Header.ID = 0x0835;
++    Reply.Header.Size = sizeof(Reply) - sizeof(Header_t);
++    Reply.Function = gCurrentFunction;
++    Reply.Vfo = gEeprom.TX_VFO;
++    Reply.Channel = gEeprom.ScreenChannel[gEeprom.TX_VFO];
++    Reply.RxFreq = gTxVfo->pRX->Frequency;
++    Reply.TxFreq = gTxVfo->pTX->Frequency;
++    Reply.RxType = gTxVfo->pRX->CodeType;
++    Reply.RxCode = gTxVfo->pRX->Code;
++    Reply.TxType = gTxVfo->pTX->CodeType;
++    Reply.TxCode = gTxVfo->pTX->Code;
++#ifdef ENABLE_FEAT_F4HWN
++    Reply.Session = gSetting_set_ptt_session;
++#else
++    Reply.Session = 0;
++#endif
++    Reply.Screen = gScreenToDisplay;
++    Reply.Remote = gRemotePtt_10ms != 0;
++    Reply.Pad = 0;
++    SendReply(Port, &Reply, sizeof(Reply));
++}
++#endif
++
+ bool UART_IsCommandAvailable(uint32_t Port)
+ {
+     uint16_t Index;
+@@ -1594,6 +1698,18 @@ void UART_HandleCommand(uint32_t Port)
+         }
+ #endif
+ 
++#ifdef ENABLE_WEBRX_REMOTE
++        case 0x0830:
++            CMD_0830_RemotePtt(Port, pUART_Command->Buffer);
++            break;
++        case 0x0832:
++            CMD_0832_SelectChannel(Port, pUART_Command->Buffer);
++            break;
++        case 0x0834:
++            CMD_0834_Status(Port);
++            break;
++#endif
++
+ #ifdef ENABLE_UART_RW_BK_REGS
+         case 0x0601:
+             CMD_0601_ReadBK4819Reg(Port, pUART_Command->Buffer);
+diff --git a/App/misc.c b/App/misc.c
+index 5b0dc70..3625284 100644
+--- a/App/misc.c
++++ b/App/misc.c
+@@ -211,6 +211,10 @@ volatile bool     gTxTimeoutReached;
+         volatile uint16_t gRxTimerCountdown_500ms;
+     #endif
+     #ifdef ENABLE_FEAT_F4HWN_K5VIEWER
++#ifdef ENABLE_WEBRX_REMOTE
++        volatile uint8_t  gRemotePtt_10ms = 0;
++        volatile uint16_t gRemoteChannel  = 0;
++#endif
+         volatile uint8_t  gUART_LockK5Viewer = 0; // lock the K5Viewer stream if Chirp is used
+         bool gUSB_K5ViewerEnabled = false;
+     #endif
+diff --git a/App/misc.h b/App/misc.h
+index 1633d02..6e22f85 100644
+--- a/App/misc.h
++++ b/App/misc.h
+@@ -490,6 +490,11 @@ unsigned long StrToUL(const char * str);
+ 
+ void FUNCTION_NOP();
+ 
++#ifdef ENABLE_WEBRX_REMOTE
++    // webRx remote control (app/uart.c 0x0830..0x0835)
++    extern volatile uint8_t  gRemotePtt_10ms;   // >0: PTT held by the host, counts down (dead-man)
++    extern volatile uint16_t gRemoteChannel;    // >0: channel (1-based) the host asked for, applied in CheckKeys
++#endif
+ static inline bool SerialConfigInProgress() { return gSerialConfigCountDown_500ms != 0; }
+ 
+ #endif
+diff --git a/CMakePresets.json b/CMakePresets.json
+index f627d1d..a3d5988 100644
+--- a/CMakePresets.json
++++ b/CMakePresets.json
+@@ -180,6 +180,17 @@
+                 "EDITION_STRING": "Service",
+                 "TARGET": "f4hwn.service"
+             }
++        },
++        {
++            "name": "WebRx",
++            "inherits": "Fusion",
++            "cacheVariables": {
++                "ENABLE_EXTRA_UART_CMD": true,
++                "ENABLE_UART_RW_BK_REGS": true,
++                "EDITION_STRING": "WebRx",
++                "TARGET": "f4hwn.webrx",
++                "ENABLE_WEBRX_REMOTE": true
++            }
+         }
+     ],
+     "buildPresets": [
+@@ -194,6 +205,10 @@
+         {
+             "name": "Service",
+             "configurePreset": "Service"
++        },
++        {
++            "name": "WebRx",
++            "configurePreset": "WebRx"
+         }
+     ]
+-}
++}
+\ No newline at end of file

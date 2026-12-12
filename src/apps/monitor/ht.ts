@@ -5,11 +5,12 @@
 // stored in empty radio channels as receive-only memories.
 
 import { K5Radio, serialSupported, type Caps } from "../../radio/k5link.js";
-import { BAND_NAMES, MODS, radioCanReceive, fmtMHz, type Channel } from "../../radio/k5proto.js";
+import { BAND_NAMES, MODS, radioCanReceive, fmtMHz, type Channel, type RadioStatus } from "../../radio/k5proto.js";
 import {
-  RANGE_PRESETS, ScanStats, SweepCollector, chirpCsv, expandRange, modeFor, runScan, signalsCsv, stepsCsv, sweepRanges,
+  RANGE_PRESETS, ScanStats, SweepCollector, chirpCsv, eventsCsv, expandRange, modeFor, parseFreqList, runScan, signalsCsv, stepsCsv, sweepRanges,
   type Measurement, type PassResult, type ScanPlan, type ScanSource, type Signal, type Slice,
 } from "../../radio/scan.js";
+import { REPEATER_DEFAULTS, repeaterCsv, testRepeater, type RepeaterResult } from "../../radio/repeater.js";
 
 export interface HtHost {
   /** "none" when no SDR is connected. */
@@ -19,6 +20,8 @@ export interface HtHost {
   sdrSpan(): [number, number] | null;
   /** Strongest bin of the live spectrum within ±bw/2 of hz (NaN outside the span). */
   sdrPeak(hz: number, bwHz: number): number;
+  /** Strongest bin and its frequency within ±bw/2 of hz, or null outside the live span. */
+  sdrPeakAt(hz: number, bwHz: number): { db: number; hz: number } | null;
   sdrUnits(): string;
   startSweep(ranges: [number, number][], onSlice: (s: Slice) => void, fftSize?: number, opts?: { dwellMs?: number; onUnit?: (hz: number) => void }): Promise<number | void>;
   stopSweep(): Promise<void>;
@@ -28,7 +31,7 @@ export interface HtHost {
   log(msg: string, kind?: "ok" | "warn" | "err"): void;
 }
 
-type Target = "range" | "channels" | "signals";
+type Target = "range" | "list" | "channels" | "signals";
 interface Setup {
   name: string;
   source: ScanSource;
@@ -48,16 +51,28 @@ interface Setup {
   minBusyPct: number;
   chCount: number;
   scanlistOnly: number; // 0 = all
+  listText: string;
+  readTone: boolean;
+  // repeater test
+  callsign: string;
+  rptTxMs: number;
+  rptLbtMs: number;
+  rptListenS: number;
+  rptGapS: number;
+  rptMarginDb: number;
 }
 
 const SET_KEY = "webrx.ht.setup.v1";
 const PROF_KEY = "webrx.ht.profiles.v1";
 const RES_KEY = "webrx.ht.last.v1";
 const CH_KEY = "webrx.ht.channels.v1";
+const RPT_KEY = "webrx.ht.repeater.v1";
 
 const DEFAULTS: Setup = {
   name: "Test 1", source: "radio", target: "range", preset: "2m", loMHz: 144, hiMHz: 146, stepKHz: 12.5, bwKHz: 12.5,
   settleMs: 15, samples: 2, holdOnHit: 2, passes: 0, thrKind: "floor", thrDbm: -110, marginDb: 10, minBusyPct: 0, chCount: 200, scanlistOnly: 0,
+  listText: "145.500 Calling\n145.725\n438.650 UHF rpt\n# ranges too: 446.00625-446.19375/12.5", readTone: true,
+  callsign: "", rptTxMs: 1000, rptLbtMs: 1500, rptListenS: 4, rptGapS: 10, rptMarginDb: 10,
 };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -95,6 +110,9 @@ let liveLevel = Number.NaN;
 let liveHz = 0;
 let stepTimes: number[] = [];
 const selected = new Set<number>();
+let rptResults: RepeaterResult[] = [];
+let rptAbort: AbortController | null = null;
+let txAgreed = false;
 
 // ═══ markup ═══
 
@@ -145,11 +163,12 @@ function render(pane: HTMLElement) {
       <div class="field"><label for="htSource">Measure with</label><select id="htSource">
         <option value="radio">Radio (UV-K58)</option><option value="sdr">SDR</option><option value="both">Both (radio decides, SDR compares)</option></select></div>
       <div class="field"><label for="htTarget">What to scan</label><select id="htTarget">
-        <option value="range">Frequency range</option><option value="channels">Radio memory channels</option><option value="signals">Signals found last time</option></select></div>
+        <option value="range">Frequency range</option><option value="list">Any frequencies (type or paste)</option><option value="channels">Radio memory channels</option><option value="signals">Signals found last time</option></select></div>
       <div class="field" data-t="range"><label for="htPreset">Preset</label><select id="htPreset"><option value="">Custom</option>${RANGE_PRESETS.map((p) => `<option value="${p.id}">${esc(p.label)}</option>`).join("")}</select></div>
       <div class="field" data-t="range"><label for="htLo">Start (MHz)</label><input id="htLo" type="number" step="0.001" inputmode="decimal" /></div>
       <div class="field" data-t="range"><label for="htHi">Stop (MHz)</label><input id="htHi" type="number" step="0.001" inputmode="decimal" /></div>
       <div class="field" data-t="range"><label for="htStep">Step (kHz)</label><select id="htStep">${[2.5, 5, 6.25, 8.33, 10, 12.5, 20, 25, 50, 100].map((s) => `<option value="${s}">${s}</option>`).join("")}</select></div>
+      <div class="field htwide" data-t="list"><label for="htList">Frequencies — one per line: <code>145.5</code>, <code>145.500 Name</code>, <code>144-146</code>, <code>446.00625-446.19375/12.5</code>. One frequency = watch it continuously.</label><textarea id="htList" rows="5" spellcheck="false"></textarea></div>
       <div class="field" data-t="channels"><label for="htScanlist">Scan list</label><select id="htScanlist"><option value="0">All channels read</option>${[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option value="${n}">List ${n}</option>`).join("")}</select></div>
       <div class="field"><label for="htBw">Channel bandwidth (kHz)</label><select id="htBw">${[6.25, 8.33, 12.5, 25, 40, 200].map((s) => `<option value="${s}">${s}</option>`).join("")}</select></div>
       <div class="field"><label for="htThrKind">Busy when</label><select id="htThrKind"><option value="floor">Above noise floor by…</option><option value="abs">Above a fixed level</option></select></div>
@@ -159,6 +178,7 @@ function render(pane: HTMLElement) {
       <div class="field" data-s="radio"><label for="htSettle">Settle per step (ms)</label><input id="htSettle" type="number" min="0" step="1" inputmode="numeric" /></div>
       <div class="field" data-s="radio"><label for="htSamples">RSSI reads per step</label><input id="htSamples" type="number" min="1" max="20" step="1" inputmode="numeric" /></div>
       <div class="field" data-s="radio"><label for="htHold">Extra reads on a hit</label><input id="htHold" type="number" min="0" max="20" step="1" inputmode="numeric" /></div>
+      <label class="check" data-s="radio"><input type="checkbox" id="htTone" /> Read the sub-audible tone (CTCSS) of busy channels</label>
     </div>
     <p class="hint" id="htPlanInfo"></p>
     <div class="btns">
@@ -191,6 +211,36 @@ function render(pane: HTMLElement) {
     </div>
   </section>
 
+  <section class="card htcard">
+    <h2>Activity log <small id="htEvCount"></small></h2>
+    <p class="hint">Each transmission heard during the test: when it started, how long it lasted, how strong it was. Busy channels with several short transmissions are in active use.</p>
+    <div class="httable"><table class="sigtable" id="htEvTable"></table></div>
+    <div class="btns"><button class="btn ghost small" id="htEvCsv" type="button">⬇ Activity CSV</button></div>
+  </section>
+
+  <section class="card htcard" id="htRptCard" hidden>
+    <h2>Repeater test <small>transmits</small></h2>
+    <p class="hint">Confirms a repeater is alive: the radio listens first and won't key up on a busy channel, then transmits briefly on the channel's input (with the channel's tone), unkeys and listens for the repeater's hang time and tone on the output. With the SDR running on SA, it also watches the output <i>while</i> you transmit, and measures your own transmit frequency error.</p>
+    <div class="grid2">
+      <div class="field"><label for="htCall">Your callsign (logged with every transmission)</label><input id="htCall" autocomplete="off" placeholder="ZS1…" /></div>
+      <div class="field"><label for="htRptCh">Channel</label><select id="htRptCh"></select></div>
+      <div class="field"><label for="htRptTx">Key-up time (ms)</label><input id="htRptTx" type="number" min="300" max="3000" step="100" inputmode="numeric" /></div>
+      <div class="field"><label for="htRptLbt">Listen first (ms)</label><input id="htRptLbt" type="number" min="500" max="10000" step="100" inputmode="numeric" /></div>
+      <div class="field"><label for="htRptListen">Listen after (s)</label><input id="htRptListen" type="number" min="1" max="15" step="0.5" inputmode="decimal" /></div>
+      <div class="field"><label for="htRptGap">Pause between channels (s)</label><input id="htRptGap" type="number" min="5" max="600" step="1" inputmode="numeric" /></div>
+      <div class="field"><label for="htRptMargin">Carrier above floor (dB)</label><input id="htRptMargin" type="number" min="3" max="40" step="1" inputmode="numeric" /></div>
+      <label class="check"><input type="checkbox" id="htLicence" /> I'm licensed to transmit on these channels, and I'll identify as my licence requires</label>
+    </div>
+    <p class="hint" id="htRptStatus">Radio status: —</p>
+    <div class="btns">
+      <button class="btn go" id="htRptGo" type="button">Test repeater</button>
+      <button class="btn stop" id="htRptStop" type="button" hidden>Stop</button>
+      <button class="btn ghost" id="htRptRefresh" type="button">Refresh status</button>
+    </div>
+    <div class="httable"><table class="sigtable" id="htRptTable"></table></div>
+    <div class="btns"><button class="btn ghost small" id="htRptCsv" type="button">⬇ Transmission log CSV</button><button class="btn ghost small" id="htRptClear" type="button">Clear</button></div>
+  </section>
+
   <section class="card htcard" id="htChCard" hidden>
     <h2>Radio channels <small id="htChCount"></small></h2>
     <div class="btns"><button class="btn ghost small" id="htChScan" type="button">Scan these</button><button class="btn ghost small" id="htChCsv" type="button">⬇ CSV</button></div>
@@ -215,6 +265,7 @@ function renderInfo() {
     ["Firmware", esc(radio.hello.version || "?")],
     ["Live level (RSSI)", yes(c.rssi || c.regs)],
     ["Live tuning", yes(c.regs)],
+    ["Remote PTT / channel select", yes(c.remote)],
     ["Band corrections (dB)", radio.dbmCorr.map((v, i) => `<span title="${BAND_NAMES[i]} MHz">${v > 0 ? "+" : ""}${v}</span>`).join(" ")],
     ["Battery", `<span id="htBatt">—</span>`],
   ].map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join("");
@@ -237,7 +288,7 @@ async function connect(pick: boolean) {
     radio = r;
     renderInfo();
     const live = caps.regs;
-    setStatus(`${h.version || "Radio"} · ${live ? "live control" : caps.rssi ? "level only" : "memory only"}`, live ? "ok" : "warn");
+    setStatus(`${h.version || "Radio"} · ${caps.remote ? "full control" : live ? "live control" : caps.rssi ? "level only" : "memory only"}`, live ? "ok" : "warn");
     host.log(`Radio connected: ${h.version} on ${r.label}; RSSI ${caps.rssi || caps.regs ? "yes" : "no"}, tuning ${live ? "yes" : "no"}`, "ok");
     if (!live) host.log("This firmware can't be tuned over the cable: radio scans need the F4HWN WebRx build. SDR scans of its channels still work.", "warn");
     $("htConnect").hidden = true;
@@ -245,6 +296,8 @@ async function connect(pick: boolean) {
     ($("htReadCh") as HTMLButtonElement).disabled = false;
     $("htLiveCard").hidden = !(caps.rssi || caps.regs);
     ($("htTuneBtn") as HTMLButtonElement).disabled = !live;
+    $("htRptCard").hidden = !caps.remote;
+    if (caps.remote) { renderRptChannels(); void refreshStatus(); }
     ($("htRestore") as HTMLButtonElement).disabled = !live;
     if (live) { try { liveHz = await r.currentHz(); $("htLiveHz").textContent = fmtMHz(liveHz); } catch {} }
     const v = await r.battery();
@@ -269,6 +322,8 @@ function disconnected() {
   $("htDisconnect").hidden = true;
   ($("htReadCh") as HTMLButtonElement).disabled = true;
   $("htLiveCard").hidden = true;
+  $("htRptCard").hidden = true;
+  rptAbort?.abort();
   updatePlanInfo();
 }
 
@@ -307,7 +362,8 @@ function renderChannels() {
   $("htChCount").textContent = channels.length ? `(${channels.length})` : "";
   $("htChTable").innerHTML = `<tr><th>#</th><th>Name</th><th>MHz</th><th>Mode</th><th>Tone RX/TX</th><th>Lists</th><th></th></tr>` +
     channels.map((c) => `<tr><td>${c.index + 1}</td><td>${esc(c.name)}</td><td class="mono">${fmtMHz(c.rxHz)}</td><td>${MODS[c.mod] ?? "?"}${c.narrow ? " N" : ""}${c.txLock ? " 🔒" : ""}</td><td>${esc(c.rxTone || "—")} / ${esc(c.txTone || "—")}</td><td>${listNames(c.scanlist)}</td>
-      <td><button class="btn ghost small" type="button" data-ch-listen="${c.rxHz}">Listen</button>${radio?.caps.regs ? `<button class="btn ghost small" type="button" data-tune="${c.rxHz}">Radio</button>` : ""}</td></tr>`).join("");
+      <td><button class="btn ghost small" type="button" data-ch-listen="${c.rxHz}">Listen</button>${radio?.caps.regs ? `<button class="btn ghost small" type="button" data-tune="${c.rxHz}">Radio</button>` : ""}${radio?.caps.remote ? `<button class="btn ghost small" type="button" data-select="${c.index}">Select</button>${c.shift ? `<button class="btn ghost small" type="button" data-rpt="${c.index}">Rpt test</button>` : ""}` : ""}</td></tr>`).join("");
+  renderRptChannels();
 }
 function listNames(bits: number) {
   const l: number[] = [];
@@ -323,10 +379,12 @@ function bindForm() {
     ["loMHz", "htLo", "n"], ["hiMHz", "htHi", "n"], ["stepKHz", "htStep", "n"], ["bwKHz", "htBw", "n"],
     ["settleMs", "htSettle", "n"], ["samples", "htSamples", "n"], ["holdOnHit", "htHold", "n"], ["passes", "htPasses", "n"],
     ["thrKind", "htThrKind", "s"], ["thrDbm", "htThr", "n"], ["marginDb", "htMargin", "n"], ["minBusyPct", "htMinBusy", "n"],
-    ["chCount", "htChN", "n"], ["scanlistOnly", "htScanlist", "n"],
+    ["chCount", "htChN", "n"], ["scanlistOnly", "htScanlist", "n"], ["listText", "htList", "s"],
+    ["callsign", "htCall", "s"], ["rptTxMs", "htRptTx", "n"], ["rptLbtMs", "htRptLbt", "n"], ["rptListenS", "htRptListen", "n"], ["rptGapS", "htRptGap", "n"], ["rptMarginDb", "htRptMargin", "n"],
   ];
   const fill = () => {
     for (const [k, id] of ids) ($(id) as HTMLInputElement).value = String(setup[k]);
+    ($("htTone") as HTMLInputElement).checked = setup.readTone;
     syncVisibility();
     updatePlanInfo();
   };
@@ -345,6 +403,7 @@ function bindForm() {
     });
   }
   fill();
+  $("htTone").addEventListener("change", () => { setup.readTone = ($("htTone") as HTMLInputElement).checked; save(SET_KEY, setup); });
   renderProfiles();
   $("htProfSave").addEventListener("click", () => {
     const profs = load<Record<string, Setup>>(PROF_KEY, {});
@@ -388,6 +447,12 @@ function planFreqs(): { freqs: number[]; labels: Record<number, string>; stepHz:
     const freqs = [...new Set(list.map((c) => c.rxHz))].sort((a, b) => a - b);
     for (const c of list) labels[c.rxHz] ??= c.name || `CH${c.index + 1}`;
     return { freqs, labels, stepHz: setup.bwKHz * 1000 };
+  }
+  if (setup.target === "list") {
+    const r = parseFreqList(setup.listText, (setup.stepKHz || 12.5) * 1000);
+    if (r.errors.length) host.log(`Frequency list: couldn't read ${r.errors.slice(0, 3).join("; ")}${r.errors.length > 3 ? "…" : ""}`, "warn");
+    if (r.freqs.length > 20000) throw new RangeError("More than 20000 frequencies in the list");
+    return { freqs: r.freqs, labels: r.labels, stepHz: setup.bwKHz * 1000 };
   }
   if (setup.target === "signals") {
     const freqs = [...new Set(lastSignals.map((s) => s.hz))].sort((a, b) => a - b);
@@ -496,6 +561,11 @@ async function start() {
         } else if (plan.source === "sdr") await new Promise((r) => setTimeout(r, 400)); // a fresh averaged frame
       },
       fix: () => host.fix(),
+      tone: useRadio && setup.readTone && radio!.caps.regs ? async () => {
+        await new Promise((r) => setTimeout(r, 120)); // the tone detector needs a moment on the signal
+        const t = await radio!.tone();
+        return t?.kind === "ctcss" ? t.label : t?.kind === "dcs" ? "DCS" : undefined;
+      } : undefined,
     }, {
       onStep: (m, i) => {
         lastPass.set(m.hz, m);
@@ -511,13 +581,14 @@ async function start() {
         $("htRunInfo").textContent = `Pass ${r.pass} done in ${(r.ms / 1000).toFixed(1)} s · ${r.hits} busy · floor ${num(plan.source === "sdr" ? r.floorSdr : r.floorRadio)} · threshold ${num(thr)} · running ${Math.round((Date.now() - t0) / 1000)} s`;
         lastSignals = st.signals();
         renderSignals();
+        renderEvents();
         draw(lastPass, thr);
         saveResults(plan);
         updatePlanInfo();
         void passT0;
       },
     }, sig);
-    if (stats) { lastSignals = stats.signals(); renderSignals(); saveResults(plan); }
+    if (stats) { lastSignals = stats.signals(); renderSignals(); renderEvents(); saveResults(plan); }
     host.log(`HT test "${plan.name}" ${sig.aborted ? "stopped" : "finished"}: ${stats?.passes.length ?? 0} passes, ${lastSignals.length} active signals`, "ok");
   } catch (e: any) {
     host.log(`HT test: ${e?.message || e}`, "err");
@@ -549,10 +620,11 @@ function renderSignals() {
   $("htCrossCal").textContent = cc ? `Radio − SDR over ${cc.n} signals: ${cc.offsetDb > 0 ? "+" : ""}${cc.offsetDb.toFixed(1)} dB. Add this to the SDR's offset to read radio-referenced dBm.` : "";
   const units = host.sdrUnits();
   $("htSigTable").innerHTML = list.length
-    ? `<tr><th></th><th>MHz</th><th>Name</th><th>Busy</th><th>Radio dBm</th><th>SDR ${esc(units)}</th><th>Last</th><th></th></tr>` +
+    ? `<tr><th></th><th>MHz</th><th>Name</th><th>Busy</th><th>Tx</th><th>Tone</th><th>Radio dBm</th><th>SDR ${esc(units)}</th><th>Last</th><th></th></tr>` +
       list.map((s) => `<tr><td><input type="checkbox" data-sel="${s.hz}"${selected.has(s.hz) ? " checked" : ""} aria-label="Select ${fmtMHz(s.hz)}"></td>
         <td class="mono">${fmtMHz(s.hz)}${s.hi > s.lo ? `<small> ±${((s.hi - s.lo) / 2e3).toFixed(1)}k</small>` : ""}</td><td>${esc(s.label || "")}</td>
         <td><span class="busybar" style="--p:${(s.occupancy * 100).toFixed(0)}%"></span>${(s.occupancy * 100).toFixed(0)}% <small>${s.hits}/${s.passes}</small></td>
+        <td title="transmissions · air time">${s.events ?? 0}<small> · ${fmtDur(s.airtimeMs ?? 0)}</small></td><td class="mono">${esc(s.tone || "")}</td>
         <td class="mono">${num(s.peakRadio)}</td><td class="mono">${num(s.peakSdr)}</td><td>${ago(s.lastHit)}</td>
         <td><button class="btn ghost small" type="button" data-ch-listen="${s.hz}">Listen</button>${radio?.caps.regs ? `<button class="btn ghost small" type="button" data-tune="${s.hz}">Radio</button>` : ""}</td></tr>`).join("")
     : `<tr><td class="hint">No busy frequencies yet. Run a test, or lower the threshold.</td></tr>`;
@@ -587,6 +659,118 @@ async function storeSelected() {
   } finally {
     b.disabled = false;
     b.textContent = "Store selected in radio";
+  }
+}
+
+const fmtDur = (ms: number) => (ms < 60000 ? `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s` : `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s`);
+
+function renderEvents() {
+  const ev = stats?.events ?? [];
+  $("htEvCount").textContent = ev.length ? `(${ev.length})` : "";
+  const now = Date.now();
+  const rows = ev.slice(-200).reverse();
+  $("htEvTable").innerHTML = rows.length
+    ? `<tr><th>Start</th><th>MHz</th><th>Name</th><th>Length</th><th>Peak</th><th>Tone</th></tr>` +
+      rows.map((e) => `<tr${e.end ? "" : ' class="onair"'}><td>${new Date(e.start).toLocaleTimeString()}</td><td class="mono">${fmtMHz(e.hz)}</td><td>${esc(e.label || "")}</td>
+        <td>${e.end ? fmtDur(e.end - e.start) : `on air ${fmtDur(now - e.start)}`}</td><td class="mono">${num(e.peak)}</td><td class="mono">${esc(e.tone || "")}</td></tr>`).join("")
+    : `<tr><td class="hint">No transmissions logged yet.</td></tr>`;
+}
+
+// ═══ repeater test ═══
+
+function renderRptChannels() {
+  const sel = $("htRptCh") as HTMLSelectElement | null;
+  if (!sel) return;
+  const keep = sel.value;
+  const rpt = channels.filter((c) => c.shift);
+  const lists = [...new Set(channels.flatMap((c) => [1, 2, 3, 4, 5, 6, 7, 8].filter((n) => c.scanlist & (1 << (n - 1)))))].sort();
+  sel.innerHTML = `<option value="cur">The radio's current channel</option>` +
+    rpt.map((c) => `<option value="${c.index}">${c.index + 1} · ${esc(c.name || "")} ${fmtMHz(c.rxHz, 4)} (${c.shift === 1 ? "+" : "−"}${(c.offsetHz / 1e6).toFixed(3)})${c.txTone ? " " + esc(c.txTone) : ""}</option>`).join("") +
+    (rpt.length > 1 ? `<option value="all">All ${rpt.length} repeater channels (one after another)</option>` : "") +
+    lists.map((n) => `<option value="list${n}">Repeater channels in scan list ${n}</option>`).join("");
+  if (Array.from(sel.options).some((o) => o.value === keep)) sel.value = keep;
+}
+
+function showStatus(s: RadioStatus) {
+  $("htRptStatus").textContent = `Radio status: ${s.channel < 1024 ? `channel ${s.channel + 1}` : "frequency mode"} · RX ${fmtMHz(s.rxHz, 4)} · TX ${fmtMHz(s.txHz, 4)}${Math.abs(s.txHz - s.rxHz) > 1000 ? ` (${s.txHz > s.rxHz ? "+" : "−"}${(Math.abs(s.txHz - s.rxHz) / 1e6).toFixed(3)} MHz)` : " (simplex)"}` +
+    `${s.txTone ? ` · TX tone ${s.txTone}` : " · no TX tone"}${s.transmitting ? " · TRANSMITTING" : s.squelchOpen ? " · receiving" : ""}${s.pttSession ? " · one-push PTT is on (turn it off for remote PTT)" : ""}${s.mainScreen ? "" : " · not on the main screen"}`;
+}
+
+const VERDICT: Record<string, string> = { answered: "✅ answered", "no-answer": "❌ no answer", busy: "⏸ busy, skipped", "no-tx": "⚠ didn't transmit", "simplex-reply": "↩ reply heard", error: "⚠ error" };
+
+function renderRpt() {
+  $("htRptTable").innerHTML = rptResults.length
+    ? `<tr><th>Time</th><th>Ch</th><th>Output / input</th><th>Result</th><th>Hang</th><th>Tone</th><th>SDR</th><th>Note</th></tr>` +
+      rptResults.slice().reverse().map((r) => `<tr><td>${new Date(r.t).toLocaleTimeString()}</td><td>${r.channel < 1024 ? r.channel + 1 : "VFO"} ${esc(r.name)}</td>
+        <td class="mono">${fmtMHz(r.rxHz, 4)}<small> / ${fmtMHz(r.txHz, 4)}${r.txTone ? " " + esc(r.txTone) : ""}</small></td><td>${VERDICT[r.verdict] ?? r.verdict}</td>
+        <td>${r.tailMs ? `${(r.tailMs / 1000).toFixed(1)}s <small>${num(r.tailPeakDbm, 0)} dBm</small>` : "—"}</td><td class="mono">${esc(r.toneHeard || "")}</td>
+        <td>${Number.isFinite(r.sdrOutputRise) ? `out +${r.sdrOutputRise.toFixed(0)} dB` : ""}${Number.isFinite(r.sdrInputErrHz) ? `<small> · TX err ${r.sdrInputErrHz > 0 ? "+" : ""}${r.sdrInputErrHz.toFixed(0)} Hz</small>` : ""}</td>
+        <td class="note">${esc(r.note)}</td></tr>`).join("")
+    : `<tr><td class="hint">No repeater tests yet.</td></tr>`;
+}
+
+async function refreshStatus() {
+  if (!radio?.caps.remote) return null;
+  try { const s = await radio.status(); showStatus(s); return s; } catch (e: any) { host.log(`Status: ${e?.message || e}`, "warn"); return null; }
+}
+
+async function runRepeaterTests() {
+  if (!radio?.caps.remote) { host.log("Repeater tests need the webRx firmware (PTT over the cable)", "err"); return; }
+  if (abort || rptAbort) { host.log("Stop the scan first", "warn"); return; }
+  if (!setup.callsign.trim()) { host.log("Enter your callsign: every transmission is logged with it", "warn"); $("htCall").focus(); return; }
+  if (!($("htLicence") as HTMLInputElement).checked) { host.log("Tick the licence box to enable transmitting", "warn"); return; }
+  const v = ($("htRptCh") as HTMLSelectElement).value;
+  let list: (Channel | null)[];
+  if (v === "cur") list = [null];
+  else if (v === "all") list = channels.filter((c) => c.shift);
+  else if (v.startsWith("list")) { const n = Number(v.slice(4)); list = channels.filter((c) => c.shift && c.scanlist & (1 << (n - 1))); }
+  else list = channels.filter((c) => c.index === Number(v));
+  if (!list.length) { host.log("No channels to test", "warn"); return; }
+  const txMs = Math.max(300, Math.min(3000, setup.rptTxMs || 1000));
+  if (!txAgreed) {
+    const ok = confirm(`This keys your radio's transmitter for ${(txMs / 1000).toFixed(1)} s on ${list.length === 1 ? "one channel" : `${list.length} channels, one at a time`}, only when the channel is clear.\n\nTransmit as ${setup.callsign.trim().toUpperCase()}?`);
+    if (!ok) return;
+    txAgreed = true;
+  }
+  stopWatch();
+  rptAbort = new AbortController();
+  const sig = rptAbort.signal;
+  $("htRptGo").hidden = true;
+  $("htRptStop").hidden = false;
+  const call = setup.callsign.trim().toUpperCase();
+  try {
+    for (let i = 0; i < list.length && !sig.aborted; i++) {
+      const c = list[i];
+      if (c) { $("htRptStatus").textContent = `Selecting channel ${c.index + 1}…`; showStatus(await radio.selectChannel(c.index)); await new Promise((r) => setTimeout(r, 400)); }
+      else await refreshStatus();
+      $("htRptStatus").textContent += " · listening before transmit…";
+      const res = await testRepeater({
+        status: () => radio!.status(),
+        ready: () => radio!.pttReady((ms) => { $("htRptStatus").textContent = `Waiting ${Math.ceil(ms / 1000)} s for the radio to leave programming mode…`; }),
+        rssi: async () => (await radio!.rssi()).dbm,
+        keyFor: (ms, tick, ab) => radio!.keyFor(ms, tick, ab),
+        tone: radio.caps.regs ? () => radio!.tone() : undefined,
+        sdrPeak: (hz, bw) => host.sdrPeakAt(hz, bw),
+        fix: () => host.fix(),
+      }, { txMs, lbtMs: Math.max(500, setup.rptLbtMs), listenMs: Math.max(1000, setup.rptListenS * 1000), marginDb: setup.rptMarginDb, busyMarginDb: setup.rptMarginDb }, { name: c?.name ?? "", callsign: call }, sig);
+      rptResults.push(res);
+      if (rptResults.length > 500) rptResults.shift();
+      save(RPT_KEY, rptResults);
+      renderRpt();
+      host.log(`Repeater ${fmtMHz(res.rxHz, 4)}: ${res.note}`, res.verdict === "answered" ? "ok" : res.verdict === "no-tx" || res.verdict === "error" ? "err" : "warn");
+      if (i + 1 < list.length && !sig.aborted) {
+        const gap = Math.max(5, setup.rptGapS) * 1000, g0 = Date.now();
+        while (Date.now() - g0 < gap && !sig.aborted) { $("htRptStatus").textContent = `Next channel in ${Math.ceil((gap - (Date.now() - g0)) / 1000)} s`; await new Promise((r) => setTimeout(r, 250)); }
+      }
+    }
+  } catch (e: any) {
+    host.log(`Repeater test: ${e?.message || e}`, "err");
+  } finally {
+    try { await radio?.ptt(false); } catch {}
+    rptAbort = null;
+    $("htRptGo").hidden = false;
+    $("htRptStop").hidden = true;
+    await refreshStatus();
   }
 }
 
@@ -745,6 +929,7 @@ export function initHt(h: HtHost) {
   $("htClear").addEventListener("click", () => {
     if (abort) return;
     stats = null; lastSignals = []; selected.clear();
+    renderEvents();
     try { localStorage.removeItem(RES_KEY); } catch {}
     renderSignals();
     const c = $("htCanvas") as HTMLCanvasElement; c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
@@ -760,18 +945,37 @@ export function initHt(h: HtHost) {
       channels.map((c) => [c.index + 1, `"${c.name.replace(/"/g, '""')}"`, fmtMHz(c.rxHz), fmtMHz(c.offsetHz), ["", "+", "-"][c.shift] ?? "", MODS[c.mod] ?? "", c.narrow ? 1 : 0, c.rxTone, c.txTone, c.txLock ? 1 : 0, listNames(c.scanlist)].join(",")));
     download(`radio_channels_${stamp()}.csv`, rows.join("\n") + "\n");
   });
+  try { rptResults = JSON.parse(localStorage.getItem(RPT_KEY) || "[]"); } catch { rptResults = []; }
+  renderRpt();
+  renderEvents();
+  $("htRptGo").addEventListener("click", () => runRepeaterTests());
+  $("htRptStop").addEventListener("click", () => rptAbort?.abort());
+  $("htRptRefresh").addEventListener("click", () => refreshStatus());
+  $("htRptCsv").addEventListener("click", () => rptResults.length ? download(`tx_log_${stamp()}.csv`, repeaterCsv(rptResults)) : host.log("No repeater tests yet", "warn"));
+  $("htRptClear").addEventListener("click", () => { if (confirm("Clear the repeater results and transmission log on this device?")) { rptResults = []; save(RPT_KEY, []); renderRpt(); } });
+  $("htEvCsv").addEventListener("click", () => stats?.events.length ? download(`ht_activity_${stamp()}.csv`, eventsCsv(stats)) : host.log("No transmissions logged yet", "warn"));
   pane.addEventListener("change", (e) => {
     const t = e.target as HTMLInputElement;
     if (t.dataset.sel) { const hz = Number(t.dataset.sel); t.checked ? selected.add(hz) : selected.delete(hz); }
   });
   pane.addEventListener("click", (e) => {
-    const b = (e.target as HTMLElement).closest<HTMLElement>("[data-ch-listen],[data-tune]");
+    const b = (e.target as HTMLElement).closest<HTMLElement>("[data-ch-listen],[data-tune],[data-select],[data-rpt]");
     if (!b) return;
+    if (b.dataset.select) {
+      if (abort || rptAbort) { host.log("Stop the test first", "warn"); return; }
+      void radio?.selectChannel(Number(b.dataset.select)).then((s) => { showStatus(s); liveHz = s.rxHz; host.log(`Radio on channel ${s.channel + 1}`, "ok"); }).catch((er) => host.log(String(er?.message || er), "err"));
+      return;
+    }
+    if (b.dataset.rpt) {
+      ($("htRptCh") as HTMLSelectElement).value = b.dataset.rpt;
+      $("htRptCard").scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
     if (b.dataset.chListen) { const hz = Number(b.dataset.chListen); host.listen(hz, modeFor(hz, setup.bwKHz * 1000) === "AM"); }
     else if (b.dataset.tune) void tuneRadio(Number(b.dataset.tune));
   });
   window.addEventListener("webrx:tab", (e) => { if ((e as CustomEvent).detail === "ht") { updatePlanInfo(); renderSignals(); } });
-  window.addEventListener("beforeunload", () => { void radio?.restore(); });
+  window.addEventListener("beforeunload", () => { rptAbort?.abort(); if (radio?.caps.remote) void radio.ptt(false).catch(() => {}); void radio?.restore(); });
   setInterval(() => { if (!abort && !watchT && liveHz && document.body.dataset.tab === "ht") showLive(); }, 1000);
 }
 

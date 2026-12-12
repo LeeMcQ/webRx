@@ -4086,7 +4086,24 @@ function peakAt(freqHz: number, bw: number): number {
   return Number.isFinite(m) ? m : NaN;
 }
 
+/** Strongest bin and its frequency within ±bw/2 of hz (live spectrum only). */
+function peakBinAt(freqHz: number, bw: number): { db: number; hz: number } | null {
+  const n = spec.length;
+  if (!n || !running || remote.connected || pb) return null;
+  const lo = cfg.freqMHz * 1e6 - cfg.sampleRate / 2;
+  if (freqHz - bw / 2 < lo || freqHz + bw / 2 > lo + cfg.sampleRate) return null;
+  // use the raw (unsmoothed) frame so a short key-up shows straight away
+  const arr = raw.length === n ? raw : spec;
+  const add = arr === raw ? cfg.cal : 0;
+  const k0 = Math.max(0, Math.floor(((freqHz - bw / 2 - lo) / cfg.sampleRate) * n));
+  const k1 = Math.min(n - 1, Math.ceil(((freqHz + bw / 2 - lo) / cfg.sampleRate) * n));
+  let m = -Infinity, km = k0;
+  for (let k = k0; k <= k1; ++k) if (arr[k] > m) { m = arr[k]; km = k; }
+  return Number.isFinite(m) ? { db: m + add, hz: lo + ((km + 0.5) / n) * cfg.sampleRate } : null;
+}
+
 const htHost: HtHost = {
+  sdrPeakAt: peakBinAt,
   sdrKind: () => surveyHost.deviceKind() as ReturnType<HtHost["sdrKind"]>,
   sdrRunning: () => running && !remote.connected && !pb,
   sdrSpan: () => (running && !remote.connected && !pb ? [cfg.freqMHz * 1e6 - cfg.sampleRate * 0.45, cfg.freqMHz * 1e6 + cfg.sampleRate * 0.45] : null),

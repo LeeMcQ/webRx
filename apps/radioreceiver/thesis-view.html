@@ -703,6 +703,10 @@
       .busybar { display: inline-block; width: 36px; height: 6px; margin-right: 6px; border-radius: 3px; vertical-align: middle;
         background: linear-gradient(90deg, var(--warn) var(--p), var(--panel-2) var(--p)); border: 1px solid var(--line); }
       #htWatch[aria-pressed="true"] { background: var(--accent); color: #fff; }
+      .htwide { grid-column: 1 / -1; } .htwide textarea { width: 100%; font: var(--t13) var(--mono); background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px; resize: vertical; }
+      .htwide label code { font-size: 11px; }
+      .sigtable tr.onair td { color: var(--ok); }
+      .sigtable td.note { white-space: normal; min-width: 220px; color: var(--muted); font-family: inherit; }
       @media (max-width: 999px) and (min-height: 501px), (max-width: 999px) and (orientation: portrait) {
         .tab.more-item { display: none; } .tab.moretab { display: flex; }
         .tab.moretab[aria-expanded="true"], body.in-more .tab.moretab { color: #fff; }

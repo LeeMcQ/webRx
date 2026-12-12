@@ -30,6 +30,17 @@ export interface Measurement {
   radio?: number; // dBm
   sdr?: number; // dBm (calibrated) or dBFS
   t: number;
+  tone?: string; // sub-audible tone the radio detected on a hit
+}
+
+/** One transmission heard on a frequency: from the first pass it was busy to the first pass it wasn't. */
+export interface ActivityEvent {
+  hz: number;
+  label?: string;
+  start: number;
+  end: number | null; // null while still on air
+  peak: number;
+  tone?: string;
 }
 
 export interface FreqStat {
@@ -46,6 +57,8 @@ export interface FreqStat {
   lastHit: number | null;
   lat?: number;
   lon?: number;
+  tone?: string;
+  onAir: ActivityEvent | null;
 }
 
 export interface Signal {
@@ -63,6 +76,9 @@ export interface Signal {
   lastHit: number | null;
   lat?: number;
   lon?: number;
+  tone?: string;
+  events: number; // transmissions heard
+  airtimeMs: number; // total time on air over the test
 }
 
 export interface PassResult {
@@ -101,8 +117,19 @@ export function thresholdFor(plan: ScanPlan, floor: number): number {
 export class ScanStats {
   readonly by = new Map<number, FreqStat>();
   passes: PassResult[] = [];
+  events: ActivityEvent[] = [];
   constructor(readonly plan: ScanPlan) {
-    for (const hz of plan.freqs) this.by.set(hz, { hz, label: plan.labels?.[hz], passes: 0, hits: 0, peakRadio: NAN, peakSdr: NAN, lastRadio: NAN, lastSdr: NAN, meanLin: 0, firstHit: null, lastHit: null });
+    for (const hz of plan.freqs) this.by.set(hz, { hz, label: plan.labels?.[hz], passes: 0, hits: 0, peakRadio: NAN, peakSdr: NAN, lastRadio: NAN, lastSdr: NAN, meanLin: 0, firstHit: null, lastHit: null, onAir: null });
+  }
+
+  /** Ends every transmission still on air (at the end of a test). */
+  closeOpen(t = Date.now()): void {
+    for (const s of this.by.values()) if (s.onAir) { s.onAir.end = Math.max(s.onAir.start, s.lastHit ?? t); s.onAir = null; }
+  }
+
+  /** Transmissions per frequency (closed and on air). */
+  eventsFor(hz: number): ActivityEvent[] {
+    return this.events.filter((e) => e.hz === hz);
   }
 
   /**
@@ -125,12 +152,24 @@ export class ScanStats {
       const thr = src === "sdr" ? ts : tr;
       if (lvl === undefined || !Number.isFinite(lvl)) continue;
       s.meanLin += (lin(lvl) - s.meanLin) / s.passes;
+      if (m.tone) s.tone = m.tone;
       if (lvl >= thr) {
         hits++;
         s.hits++;
         s.firstHit ??= m.t;
         s.lastHit = m.t;
         if (pos) { s.lat = pos.lat; s.lon = pos.lon; }
+        if (!s.onAir) {
+          s.onAir = { hz: s.hz, label: s.label, start: m.t, end: null, peak: lvl, tone: m.tone };
+          this.events.push(s.onAir);
+          if (this.events.length > 5000) this.events.splice(0, this.events.length - 5000);
+        } else {
+          if (lvl > s.onAir.peak) s.onAir.peak = lvl;
+          if (m.tone) s.onAir.tone = m.tone;
+        }
+      } else if (s.onAir) {
+        s.onAir.end = m.t;
+        s.onAir = null;
       }
     }
     const r: PassResult = { pass: this.passes.length + 1, floorRadio: fr, floorSdr: fs, thresholdRadio: tr, thresholdSdr: ts, hits, ms: tookMs };
@@ -153,6 +192,10 @@ export class ScanStats {
       const best = g.reduce((a, b) => (b[key] > a[key] || !Number.isFinite(a[key]) ? b : a));
       const hits = Math.max(...g.map((s) => s.hits));
       const passes = Math.max(...g.map((s) => s.passes));
+      const hzs = new Set(g.map((s) => s.hz));
+      const ev = this.events.filter((e) => hzs.has(e.hz));
+      const now = Date.now();
+      const airtimeMs = ev.reduce((a, e) => a + Math.max(0, (e.end ?? now) - e.start), 0);
       return {
         hz: best.hz, lo: g[0].hz, hi: g[g.length - 1].hz, label: best.label,
         occupancy: passes ? hits / passes : 0, hits, passes,
@@ -160,7 +203,8 @@ export class ScanStats {
         delta: Number.isFinite(best.peakRadio) && Number.isFinite(best.peakSdr) ? best.peakRadio - best.peakSdr : NAN,
         firstHit: Math.min(...g.map((s) => s.firstHit ?? Infinity)),
         lastHit: Math.max(...g.map((s) => s.lastHit ?? -Infinity)),
-        lat: best.lat, lon: best.lon,
+        lat: best.lat, lon: best.lon, tone: g.find((s) => s.tone)?.tone,
+        events: ev.length, airtimeMs,
       };
     });
     return out.filter((s) => s.occupancy >= minOccupancy).sort((a, b) => b.occupancy - a.occupancy || (b[key] as number) - (a[key] as number));
@@ -182,6 +226,8 @@ export interface Measurers {
   /** Called before each radio pass (e.g. to fetch a fresh SDR sweep). */
   beforePass?: () => Promise<void>;
   fix?: () => { lat: number; lon: number } | null;
+  /** Sub-audible tone on a hit (radio only). */
+  tone?: (hz: number) => Promise<string | undefined>;
 }
 
 export interface ScanEvents {
@@ -216,6 +262,7 @@ export async function runScan(plan: ScanPlan, meas: Measurers, ev: ScanEvents, s
           const v = await meas.radio!(hz);
           if (v > (m.radio ?? -Infinity)) m.radio = v;
         }
+        if (useRadio && meas.tone) m.tone = await meas.tone(hz).catch(() => undefined);
       }
       ms.push(m);
       ev.onStep?.(m, i, plan.freqs.length);
@@ -226,6 +273,7 @@ export async function runScan(plan: ScanPlan, meas: Measurers, ev: ScanEvents, s
     pass++;
     ev.onPass?.(r, stats);
   }
+  stats.closeOpen();
   return stats;
 }
 
@@ -239,9 +287,9 @@ const iso = (t: number | null) => (t && Number.isFinite(t) ? new Date(t).toISOSt
 
 export function signalsCsv(stats: ScanStats, meta: Record<string, string | number>): string {
   const head = Object.entries(meta).map(([k, v]) => `# ${k}: ${v}`);
-  const rows = [["freq_mhz", "lo_mhz", "hi_mhz", "label", "occupancy_pct", "hits", "passes", "peak_radio_dbm", "peak_sdr", "radio_minus_sdr_db", "first_hit", "last_hit", "lat", "lon"].join(",")];
+  const rows = [["freq_mhz", "lo_mhz", "hi_mhz", "label", "occupancy_pct", "hits", "passes", "transmissions", "airtime_s", "tone", "peak_radio_dbm", "peak_sdr", "radio_minus_sdr_db", "first_hit", "last_hit", "lat", "lon"].join(",")];
   for (const s of stats.signals()) {
-    rows.push([(s.hz / 1e6).toFixed(5), (s.lo / 1e6).toFixed(5), (s.hi / 1e6).toFixed(5), s.label, (s.occupancy * 100).toFixed(1), s.hits, s.passes,
+    rows.push([(s.hz / 1e6).toFixed(5), (s.lo / 1e6).toFixed(5), (s.hi / 1e6).toFixed(5), s.label, (s.occupancy * 100).toFixed(1), s.hits, s.passes, s.events, (s.airtimeMs / 1000).toFixed(1), s.tone,
       s.peakRadio.toFixed?.(1), s.peakSdr.toFixed?.(1), s.delta.toFixed?.(1), iso(s.firstHit), iso(s.lastHit), s.lat?.toFixed(6), s.lon?.toFixed(6)].map(csvCell).join(","));
   }
   return [...head, ...rows].join("\n") + "\n";
@@ -350,4 +398,40 @@ export function sweepRanges(freqs: number[], marginHz: number): [number, number]
     else out.push([lo, hi]);
   }
   return out.map(([a, b]) => [a / 1e6, b / 1e6]);
+}
+
+/** Every transmission heard: start, end, duration, peak, tone. */
+export function eventsCsv(stats: ScanStats): string {
+  const rows = ["start,end,duration_s,freq_mhz,label,peak,tone,on_air"];
+  for (const e of stats.events)
+    rows.push([new Date(e.start).toISOString(), e.end ? new Date(e.end).toISOString() : "", e.end ? ((e.end - e.start) / 1000).toFixed(1) : "", (e.hz / 1e6).toFixed(5), e.label, e.peak.toFixed(1), e.tone, e.end ? 0 : 1].map(csvCell).join(","));
+  return rows.join("\n") + "\n";
+}
+
+/**
+ * Frequencies typed or pasted by the user. One entry per line or comma:
+ * "145.5", "145.500 CALL", "145500000", "433.92 MHz LPD", "144-146" (range, uses stepHz),
+ * "144-146/25" (range with its own step in kHz). Separate with new lines, ";" or ", " (comma + space;
+ * "433,92" is read as a decimal comma). Values under 10 000 are MHz, larger ones Hz.
+ */
+export function parseFreqList(text: string, stepHz: number): { freqs: number[]; labels: Record<number, string>; errors: string[] } {
+  const freqs: number[] = [], labels: Record<number, string> = {}, errors: string[] = [];
+  const toHz = (s: string) => { const v = parseFloat(s.replace(",", ".")); return v < 10000 ? Math.round(v * 1e6) : Math.round(v); };
+  for (const raw of text.split(/[\n;]+|,\s+/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const r = line.match(/^(\d+(?:[.,]\d+)?)\s*-\s*(\d+(?:[.,]\d+)?)(?:\s*\/\s*(\d+(?:[.,]\d+)?))?/);
+    if (r) {
+      const st = r[3] ? parseFloat(r[3].replace(",", ".")) * 1000 : stepHz;
+      try { freqs.push(...expandRange(toHz(r[1]), toHz(r[2]), st)); } catch (e: any) { errors.push(`${line}: ${e.message}`); }
+      continue;
+    }
+    const m = line.match(/^(\d+(?:[.,]\d+)?)\s*(?:mhz|MHz|Hz|hz)?\s*(.*)$/);
+    if (!m) { errors.push(line); continue; }
+    const hz = toHz(m[1]);
+    if (!(hz >= 1e6 && hz <= 6e9)) { errors.push(`${line}: out of range`); continue; }
+    freqs.push(hz);
+    if (m[2]) labels[hz] = m[2].trim().slice(0, 16);
+  }
+  return { freqs: [...new Set(freqs)].sort((a, b) => a - b), labels, errors };
 }

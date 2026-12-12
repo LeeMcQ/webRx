@@ -11,6 +11,7 @@ import {
   battFrame, decodeBatt, decodeDbmCorr, decodeHello, decodeRead, decodeReg, decodeRssi, decodeChannel,
   helloFrame, readFrame, regReadFrame, regWriteFrame, regsToHz, rssiFrame, rssiToDbm, tuneWrites, writeFrame,
   type Channel, type Hello, VHF_UHF_SPLIT_HZ, encodeAttr, encodeName, encodeRxChannel, isEmptyRecord,
+  PTT_REFUSED, decodePtt, decodeStatus, decodeTone, pttFrame, selectFrame, statusFrame, type RadioStatus,
 } from "./k5proto.js";
 
 /** The parts of a Web Serial port this driver uses (a fake one in tests). */
@@ -26,6 +27,7 @@ export interface Caps {
   rssi: boolean; // 0x0527
   regs: boolean; // 0x0601 / 0x0602
   batt: boolean; // 0x0529
+  remote: boolean; // 0x0830..0x0835 (webRx firmware): PTT, channel select, status
 }
 
 export interface LiveLevel { hz: number; dbm: number; raw: number; noise: number; glitch: number; t: number }
@@ -49,7 +51,7 @@ export function cableName(info?: { usbVendorId?: number; usbProductId?: number }
 
 export class K5Radio {
   hello: Hello | null = null;
-  caps: Caps = { rssi: false, regs: false, batt: false };
+  caps: Caps = { rssi: false, regs: false, batt: false, remote: false };
   dbmCorr: number[] = [0, 0, 0, 0, 0, 0, 0];
   /** Register values saved before live tuning, restored by restore(). */
   private saved: { ctrl: number; gpio: number; lo: number; hi: number } | null = null;
@@ -63,6 +65,8 @@ export class K5Radio {
   private waiters: { id: number; res: (r: Reply) => void }[] = [];
   private chain: Promise<unknown> = Promise.resolve();
   private closed = false;
+  /** When the radio last started a programming session (hello / memory access): PTT is refused for 6 s after. */
+  private configAt = 0;
   /** Gap after each register write: the radio services one command per main-loop pass. */
   writeGapMs = 4;
   timeoutMs = 600;
@@ -118,6 +122,7 @@ export class K5Radio {
 
   async close(): Promise<void> {
     if (this.closed) return;
+    if (this.caps.remote) { try { await this.ptt(false); } catch {} }
     try { await this.restore(); } catch {}
     this.closed = true;
     try { await this.reader?.cancel(); } catch {}
@@ -173,6 +178,7 @@ export class K5Radio {
     for (let i = 0; i < 3; i++) {
       try {
         const r = await this.exchange(helloFrame(this.ts), CMD.HELLO_R, 800);
+        this.configAt = Date.now();
         this.hello = decodeHello(r.data);
         return this.hello;
       } catch (e) { last = e; await sleep(150); }
@@ -182,10 +188,11 @@ export class K5Radio {
 
   /** Which live-control commands this firmware answers to. */
   async probe(): Promise<Caps> {
-    const c: Caps = { rssi: false, regs: false, batt: false };
+    const c: Caps = { rssi: false, regs: false, batt: false, remote: false };
     try { await this.exchange(rssiFrame(), CMD.RSSI_R, 400); c.rssi = true; } catch {}
     try { await this.exchange(regReadFrame(REG.RSSI), CMD.REG_R, 400); c.regs = true; } catch {}
     try { await this.exchange(battFrame(), CMD.BATT_R, 400); c.batt = true; } catch {}
+    try { await this.exchange(statusFrame(), CMD.STATUS_R, 400); c.remote = true; } catch {}
     this.caps = c;
     return c;
   }
@@ -198,6 +205,7 @@ export class K5Radio {
       for (let a = 0; a < 3 && !r; a++) {
         try { r = await this.exchange(readFrame(off + p, n, this.ts), CMD.READ_R); } catch (e) { if (a === 2) throw e; await this.connect(); }
       }
+      this.configAt = Date.now();
       const d = decodeRead(r!.data);
       if (d.off !== off + p) throw new Error(`read returned offset 0x${d.off.toString(16)}, wanted 0x${(off + p).toString(16)}`);
       out.set(d.data.subarray(0, n), p);
@@ -211,6 +219,7 @@ export class K5Radio {
     for (let p = 0; p < bytes.length; p += 64) {
       const chunk = bytes.subarray(p, Math.min(bytes.length, p + 64));
       const r = await this.exchange(writeFrame(off + p, chunk, this.ts), CMD.WRITE_R, 1500);
+      this.configAt = Date.now();
       const got = r.data[0] | (r.data[1] << 8);
       if (got !== off + p) throw new Error(`write ack for 0x${got.toString(16)}, wanted 0x${(off + p).toString(16)}`);
     }
@@ -335,6 +344,75 @@ export class K5Radio {
       raw = (await this.readReg(REG.RSSI)) & 0x1ff;
     } else throw new Error("This firmware can't report RSSI over the cable");
     return { hz, raw, noise, glitch, dbm: rssiToDbm(raw, hz, this.dbmCorr), t: Date.now() };
+  }
+
+  // ── webRx firmware: status, channel select, PTT ─────────────
+
+  async status(): Promise<RadioStatus> {
+    if (!this.caps.remote) throw new Error("This firmware has no status command (webRx build)");
+    return decodeStatus((await this.exchange(statusFrame(), CMD.STATUS_R)).data);
+  }
+
+  /** Switches the radio to memory channel `ch` (0-based) and waits until it is there. */
+  async selectChannel(ch: number, timeoutMs = 2500): Promise<RadioStatus> {
+    await this.restore();
+    const r = await this.exchange(selectFrame(ch), CMD.SELECT_R);
+    if (r.data[0] !== 0) throw new Error(`Channel ${ch + 1} is empty or not valid`);
+    const t0 = Date.now();
+    for (;;) {
+      const s = await this.status();
+      if (s.channel === ch) { this.tunedHz = s.rxHz; return s; }
+      if (Date.now() - t0 > timeoutMs) throw new Error("The radio didn't change channel: leave the menu, stop scanning and release PTT");
+      await sleep(60);
+    }
+  }
+
+  /** One PTT command; the radio unkeys by itself after hold100ms × 100 ms without a refresh. */
+  async ptt(on: boolean, hold100ms = 5) {
+    const r = decodePtt((await this.exchange(pttFrame(on, hold100ms), CMD.PTT_R)).data);
+    if (on && r.status) throw new Error(`The radio refused PTT: ${PTT_REFUSED[r.status] ?? `code ${r.status}`}`);
+    return r;
+  }
+
+  /**
+   * Keys the transmitter for `ms` (hard cap 5 s), refreshing the dead-man every
+   * 200 ms, and always releases. `tick` runs between refreshes (e.g. SDR reads).
+   * Returns when the radio actually went into transmit (ms after key-down), or null.
+   */
+  async keyFor(ms: number, tick?: (elapsedMs: number, transmitting: boolean) => void, abort?: AbortSignal): Promise<{ txStartMs: number | null; heldMs: number }> {
+    if (!this.caps.remote) throw new Error("This firmware can't key the radio (webRx build)");
+    ms = Math.max(100, Math.min(5000, ms));
+    await this.restore();
+    const wait = this.configAt + 6300 - Date.now();
+    if (wait > 0) await sleep(wait); // the radio refuses PTT during a programming session
+    const t0 = performance.now();
+    let txStart: number | null = null;
+    try {
+      while (performance.now() - t0 < ms && !abort?.aborted) {
+        const r = await this.ptt(true, 4);
+        const el = performance.now() - t0;
+        if (r.transmitting && txStart === null) txStart = el;
+        tick?.(el, r.transmitting);
+        if (txStart === null && el > 800) throw new Error("The radio didn't go into transmit: check TX lock, the band's TX limits and the TX timeout");
+        await sleep(Math.min(200, Math.max(0, ms - (performance.now() - t0))));
+      }
+    } finally {
+      for (let i = 0; i < 3; i++) { try { await this.ptt(false); break; } catch { await sleep(50); } }
+    }
+    return { txStartMs: txStart, heldMs: performance.now() - t0 };
+  }
+
+  /** Waits until the radio accepts PTT again after a programming session. */
+  async pttReady(onWait?: (ms: number) => void): Promise<void> {
+    const wait = this.configAt + 6300 - Date.now();
+    if (wait > 0) { onWait?.(wait); await sleep(wait); }
+  }
+
+  /** Sub-audible tone on the received signal right now, if the BK4819 found one. */
+  async tone(): Promise<ReturnType<typeof decodeTone>> {
+    if (!this.caps.regs) return null;
+    const r69 = await this.readReg(REG.CDC_HI), r68 = await this.readReg(REG.CTC);
+    return decodeTone(r68, r69);
   }
 
   /** Tunes, waits `settleMs`, then reads `samples` RSSI values; returns the strongest. */

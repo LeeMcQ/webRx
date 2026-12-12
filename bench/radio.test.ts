@@ -3,7 +3,9 @@
 import { K5Emu } from "./k5emu.js";
 import { K5Radio } from "../src/radio/k5link.js";
 import { FrameParser, buildFrame, crc16xmodem, decodeChannel, encodeRxChannel, rssiToDbm, tuneWrites, xorKey, bandOf, radioCanReceive } from "../src/radio/k5proto.js";
-import { ScanStats, SweepCollector, chirpCsv, expandRange, noiseFloor, runScan, signalsCsv, sweepRanges, type ScanPlan } from "../src/radio/scan.js";
+import { ScanStats, SweepCollector, chirpCsv, eventsCsv, expandRange, noiseFloor, parseFreqList, runScan, signalsCsv, sweepRanges, type ScanPlan } from "../src/radio/scan.js";
+import { repeaterCsv, tailLength, testRepeater, type RepeaterIo } from "../src/radio/repeater.js";
+import { decodeTone } from "../src/radio/k5proto.js";
 
 declare const process: { exit(code: number): never };
 let failures = 0;
@@ -132,6 +134,106 @@ async function main() {
 
   check("radio saw no corrupted frames", emu.badCrc === 0);
   await r.close();
+
+  // ── any frequency: typed lists ──
+  const fl = parseFreqList("145.5 Calling\n145500000\n433,92 MHz LPD\n# comment\n446.00625-446.03125/12.5\nabc\n9000", 12500);
+  check("frequency list: MHz, Hz, labels, ranges, duplicates", fl.freqs.join() === [145.5e6, 433.92e6, 446.00625e6, 446.01875e6, 446.03125e6, 9000e6].filter((f) => f <= 6e9).join() && fl.labels[145.5e6] === "Calling" && fl.labels[433.92e6] === "LPD", fl);
+  check("frequency list: bad lines reported", fl.errors.length === 2, fl.errors);
+
+  // ── activity log ──
+  const ap: ScanPlan = { ...plan, freqs: [145.5e6, 145.6e6, ...Array.from({ length: 8 }, (_, i) => 150e6 + i * 1e6)], passes: 0 };
+  const as = new ScanStats(ap);
+  const on = [[1, 0], [1, 0], [0, 1], [1, 1], [0, 0]];
+  on.forEach(([a, b], k) => as.addPass(ap.freqs.map((hz) => ({ hz, t: 1000 * (k + 1), radio: hz === 145.5e6 ? (a ? -80 : -124) : hz === 145.6e6 ? (b ? -90 : -124) : -124, tone: hz === 145.5e6 && a ? "88.5" : undefined })), 1000));
+  const e1 = as.eventsFor(145.5e6), e2 = as.eventsFor(145.6e6);
+  check("activity: two transmissions on 145.500, lengths 2 s and 1 s", e1.length === 2 && e1[0].start === 1000 && e1[0].end === 3000 && e1[1].start === 4000 && e1[1].end === 5000 && e1[0].tone === "88.5", e1);
+  check("activity: one transmission on 145.600", e2.length === 1 && e2[0].end === 5000 && e2[0].peak === -90, e2);
+  const sg = as.signals().find((x) => x.hz === 145.5e6)!;
+  check("signal: transmissions, air time, tone", sg.events === 2 && sg.airtimeMs === 3000 && sg.tone === "88.5", sg);
+  check("activity CSV", eventsCsv(as).split("\n").filter(Boolean).length === 4);
+
+  // ── tone decoding ──
+  check("CTCSS 88.5 Hz decoded from REG_68", decodeTone(Math.round((885 * 10000) / 4843), 0x8000)?.["label" as never] === "88.5");
+  check("DCS flagged from REG_69", decodeTone(0x8000, 0x0123)?.kind === "dcs");
+  check("no tone", decodeTone(0x8000, 0x8000) === null);
+  check("tail length with a short dropout", tailLength([{ ms: 20, dbm: -70 }, { ms: 500, dbm: -70 }, { ms: 600, dbm: -120 }, { ms: 700, dbm: -70 }, { ms: 1000, dbm: -120 }, { ms: 1400, dbm: -120 }], -110).ms === 700);
+
+  await remoteTests();
+}
+
+async function remoteTests() {
+  const emu = new K5Emu({
+    extraUart: true, bkRegs: true, remote: true, floorDbm: -122,
+    repeaters: [
+      { out: 145.65e6, inp: 145.05e6, needTone: 885, hangMs: 1500, dbm: -75, outTone: 1000 },
+      { out: 438.65e6, inp: 431.05e6, hangMs: 0, dbm: -80 },
+    ],
+    sky: (hz) => (Math.abs(hz - 145.775e6) < 3e3 ? -85 : -200), // someone talking on this repeater's output
+  });
+  emu.setRepeaterChannel(0, 145.65e6, 0.6e6, true, "RPT TONE", 8); // 88.5
+  emu.setRepeaterChannel(1, 145.65e6, 0.6e6, true, "RPT NOTONE");
+  emu.setRepeaterChannel(2, 145.775e6, 0.6e6, true, "BUSY");
+  emu.setRepeaterChannel(3, 438.65e6, 7.6e6, true, "UHF");
+  const r = new K5Radio(emu as any);
+  r.writeGapMs = 0;
+  await r.open();
+  await r.connect();
+  const caps = await r.probe();
+  check("webRx firmware: remote PTT / select / status", caps.remote, caps);
+  await new Promise((res) => setTimeout(res, 20));
+  const s0 = await r.selectChannel(0);
+  check("select channel 1: RX 145.650, TX 145.050, tone 88.5", s0.channel === 0 && s0.rxHz === 145.65e6 && s0.txHz === 145.05e6 && s0.txTone === "88.5", s0);
+  let threw = false;
+  try { await r.selectChannel(900); } catch { threw = true; }
+  check("selecting an empty channel is refused", threw);
+
+  // dead-man: one PTT command and nothing after → radio unkeys by itself
+  await r.ptt(true, 3);
+  const was = emu.transmitting;
+  await new Promise((res) => setTimeout(res, 450));
+  check("dead-man: unkeys ~300 ms after the last refresh", was && !emu.transmitting);
+  emu.transmissions.length = 0;
+
+  const io: RepeaterIo = {
+    status: () => r.status(), rssi: async () => (await r.rssi()).dbm,
+    keyFor: (ms, tick, ab) => r.keyFor(ms, tick, ab), tone: () => r.tone(),
+    sdrPeak: (hz) => ({ db: emu.sdrAt(hz), hz: hz + (Math.abs(hz - emu.txHz) < 6e3 ? 450 : 0) }),
+    fix: () => ({ lat: -33.46, lon: 18.73 }),
+  };
+  const o = { txMs: 600, lbtMs: 400, listenMs: 2500, marginDb: 10, busyMarginDb: 10 };
+  const a = await testRepeater(io, o, { name: "RPT TONE", callsign: "ZS1TEST" });
+  check("repeater with the right tone: answered", a.verdict === "answered", a);
+  check("hang time ≈ 1.5 s, output tone 100.0 heard", a.tailMs > 1200 && a.tailMs < 1900 && a.toneHeard === "100.0", { tail: a.tailMs, tone: a.toneHeard });
+  check("SDR saw the output come up during TX, and our TX error +450 Hz", a.sdrOutputRise > 30 && a.sdrInputErrHz === 450, a);
+  check("one transmission, about 600 ms, on the input", emu.transmissions.length === 1 && emu.transmissions[0].hz === 145.05e6 && emu.transmissions[0].end - emu.transmissions[0].start >= 550 && emu.transmissions[0].end - emu.transmissions[0].start < 1100, emu.transmissions);
+  await new Promise((res) => setTimeout(res, 1600));
+
+  await r.selectChannel(1);
+  const b = await testRepeater(io, o, { name: "RPT NOTONE", callsign: "ZS1TEST" });
+  check("same repeater without a tone: no answer, tone hint", b.verdict === "no-answer" && /tone/.test(b.note), b);
+
+  await r.selectChannel(2);
+  const n0 = emu.transmissions.length;
+  const c = await testRepeater(io, o, { name: "BUSY", callsign: "ZS1TEST" });
+  check("busy output: skipped, nothing transmitted", c.verdict === "busy" && emu.transmissions.length === n0, c);
+
+  await r.selectChannel(3);
+  const d = await testRepeater(io, { ...o, listenMs: 1500 }, { name: "UHF", callsign: "ZS1TEST" });
+  check("repeater with no hang: answered from the SDR alone", d.verdict === "answered" && d.tailMs === 0 && d.sdrOutputRise > 30, d);
+  const d2 = await testRepeater({ ...io, sdrPeak: undefined }, { ...o, listenMs: 1500 }, { name: "UHF", callsign: "ZS1TEST" });
+  check("…and without an SDR it reads as no answer", d2.verdict === "no-answer", d2);
+
+  const csv = repeaterCsv([a, b, c, d]);
+  check("transmission log CSV: callsign, verdicts, position", csv.split("\n").filter(Boolean).length === 5 && csv.includes("ZS1TEST") && csv.includes(",busy,") && csv.includes("-33.460000"), csv);
+  check("no stuck transmitter", !emu.transmitting && emu.transmissions.every((t) => t.end > 0));
+  await r.close();
+
+  const ps = new K5Emu({ extraUart: true, bkRegs: true, remote: true, pttSession: true });
+  const r2 = new K5Radio(ps as any);
+  await r2.open(); await r2.connect(); await r2.probe();
+  const e = await testRepeater({ status: () => r2.status(), rssi: async () => (await r2.rssi()).dbm, keyFor: (ms, t, ab) => r2.keyFor(ms, t, ab) }, o, { name: "", callsign: "ZS1TEST" });
+  check("one-push PTT mode: refused, reported", e.verdict === "no-tx" && /one-push/.test(e.note), e);
+  await r2.close();
 }
 
 main().then(() => {

@@ -18,6 +18,13 @@
 //   0x0529 battery                       → 0x052A voltage u16 (×10 mV), current u16      [ENABLE_EXTRA_UART_CMD]
 //   0x0601 read BK4819 reg (reg u8)      → 0x0601 reg u8, value u16                       [ENABLE_UART_RW_BK_REGS]
 //   0x0602 write BK4819 reg (reg u8, value u16), no reply                                [ENABLE_UART_RW_BK_REGS]
+//
+// webRx firmware additions (ENABLE_WEBRX_REMOTE, see firmware/f4hwn-webrx.patch):
+//   0x0830 PTT (state u8, hold ×100 ms u8) → 0x0831 status, active, transmitting, 0
+//          status: 0 ok, 1 one-push PTT mode, 2 programming session active, 3 not on main screen
+//   0x0832 select channel (ch u16, 0-based) → 0x0833 status (0 queued, 1 invalid), 0, ch u16
+//   0x0834 status → 0x0835 function, vfo, channel u16, rx u32, tx u32 (10 Hz), rxType, rxCode,
+//          txType, txCode, pttSession, screen, remoteActive, 0
 
 export const BAUD = 38400;
 export const KEY = new Uint8Array([0x16, 0x6c, 0x14, 0xe6, 0x2e, 0x91, 0x0d, 0x40, 0x21, 0x35, 0xd5, 0x40, 0x13, 0x03, 0xe9, 0x80]);
@@ -29,6 +36,9 @@ export const CMD = {
   RSSI: 0x0527, RSSI_R: 0x0528,
   BATT: 0x0529, BATT_R: 0x052a,
   REG_R: 0x0601, REG_W: 0x0602,
+  PTT: 0x0830, PTT_R: 0x0831,
+  SELECT: 0x0832, SELECT_R: 0x0833,
+  STATUS: 0x0834, STATUS_R: 0x0835,
 } as const;
 
 /** V3 EEPROM map (eeprom_compat.c). */
@@ -41,7 +51,7 @@ export const MAP = {
 } as const;
 
 /** BK4819 registers used for live tuning (driver/bk4819.c, app/spectrum.c SetF). */
-export const REG = { CTRL: 0x30, GPIO: 0x33, FREQ_LO: 0x38, FREQ_HI: 0x39, RSSI: 0x67, NOISE: 0x65, GLITCH: 0x63 } as const;
+export const REG = { CTRL: 0x30, GPIO: 0x33, FREQ_LO: 0x38, FREQ_HI: 0x39, RSSI: 0x67, NOISE: 0x65, GLITCH: 0x63, CTC: 0x68, CDC_HI: 0x69, CDC_LO: 0x6a } as const;
 export const GPIO_VHF_LNA = 0x40 >> 4; // GPIO4 pin 32
 export const GPIO_UHF_LNA = 0x40 >> 3; // GPIO3 pin 31
 export const VHF_UHF_SPLIT_HZ = 280e6;
@@ -155,6 +165,10 @@ export function battFrame() { return buildFrame(CMD.BATT); }
 export function regReadFrame(reg: number) { return buildFrame(CMD.REG_R, new Uint8Array([reg & 0xff])); }
 export function regWriteFrame(reg: number, value: number) { return buildFrame(CMD.REG_W, new Uint8Array([reg & 0xff, value & 0xff, (value >> 8) & 0xff])); }
 
+export function pttFrame(on: boolean, hold100ms = 5) { return buildFrame(CMD.PTT, new Uint8Array([on ? 1 : 0, Math.max(1, Math.min(10, hold100ms))])); }
+export function selectFrame(ch: number) { return buildFrame(CMD.SELECT, new Uint8Array([ch & 0xff, (ch >> 8) & 0xff])); }
+export function statusFrame() { return buildFrame(CMD.STATUS); }
+
 // ── reply decoders ────────────────────────────────────────────
 
 export interface Hello { version: string; hasCustomAesKey: boolean; inLockScreen: boolean }
@@ -176,6 +190,61 @@ export function decodeBatt(d: Uint8Array): { volts: number } {
 }
 export function decodeReg(d: Uint8Array): { reg: number; value: number } {
   return { reg: d[0], value: d[1] | (d[2] << 8) };
+}
+
+export interface PttReply { status: number; active: boolean; transmitting: boolean }
+export function decodePtt(d: Uint8Array): PttReply {
+  return { status: d[0], active: !!d[1], transmitting: !!d[2] };
+}
+export const PTT_REFUSED = ["", "the radio is in one-push PTT mode (turn PTT session off)", "a programming session is active (wait 6 s after reading memory)", "the radio isn't on its main screen (leave the menu)"];
+
+export interface RadioStatus {
+  transmitting: boolean;
+  squelchOpen: boolean;
+  powerSave: boolean;
+  vfo: number;
+  channel: number; // 0-based; ≥ 1024 means a VFO (frequency mode)
+  rxHz: number;
+  txHz: number;
+  rxTone: string;
+  txTone: string;
+  pttSession: boolean;
+  mainScreen: boolean;
+  remotePtt: boolean;
+}
+/** FUNCTION_* order in functions.h: FOREGROUND, TRANSMIT, MONITOR, INCOMING, RECEIVE, POWER_SAVE, BAND_SCOPE. */
+export function decodeStatus(d: Uint8Array): RadioStatus {
+  const v = new DataView(d.buffer, d.byteOffset, d.length);
+  return {
+    transmitting: d[0] === 1,
+    squelchOpen: d[0] === 2 || d[0] === 3,
+    powerSave: d[0] === 5,
+    vfo: d[1],
+    channel: v.getUint16(2, true),
+    rxHz: v.getUint32(4, true) * 10,
+    txHz: v.getUint32(8, true) * 10,
+    rxTone: toneLabel(d[12], d[13]),
+    txTone: toneLabel(d[14], d[15]),
+    pttSession: !!d[16],
+    mainScreen: d[17] === 0,
+    remotePtt: !!d[18],
+  };
+}
+
+/**
+ * Sub-audible tone the BK4819 detected (driver/bk4819.c GetCxCSSScanResult):
+ * REG_69 bit 15 clear → DCS present; else REG_68 bit 15 clear → CTCSS, frequency = (REG_68 & 0x1FFF) × 0.4843 Hz.
+ */
+export function decodeTone(r68: number, r69: number): { kind: "ctcss"; hz: number; label: string } | { kind: "dcs" } | null {
+  if ((r69 & 0x8000) === 0) return { kind: "dcs" };
+  if ((r68 & 0x8000) === 0) {
+    const hz = ((r68 & 0x1fff) * 4843) / 100000;
+    let best = -1, err = Infinity;
+    CTCSS.forEach((t, i) => { const e = Math.abs(t / 10 - hz); if (e < err) { err = e; best = i; } });
+    if (best < 0 || err > Math.max(1.5, hz * 0.015)) return null;
+    return { kind: "ctcss", hz, label: (CTCSS[best] / 10).toFixed(1) };
+  }
+  return null;
 }
 
 // ── levels and bands ──────────────────────────────────────────
