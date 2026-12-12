@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-UV2f++MKC7JNHvZ+tMuvokKvvH0jCBnBECSPxyWjqrY='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://server.arcgisonline.com; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; media-src 'self' blob:; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-QJ3QXAo/+/FHLI9sNMb/X+XGADkJe+fdF5Cj5SbiyVU='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://server.arcgisonline.com; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; media-src 'self' blob:; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="webrx-build" content="dev" />
     <meta name="theme-color" content="#0a101c" />
@@ -683,8 +683,30 @@
       .hint a { line-height: 1.8; }
 
       /* ═══ PROPOSAL shell: 6-item bar + More, FAB stack, grouped quick view, RM survey ═══ */
-      .tabbar { grid-template-columns: repeat(6, 1fr); }
+      .tabbar { grid-template-columns: repeat(7, 1fr); }
       .tab.moretab { display: none; }
+      /* HT · handheld radio */
+      .htcard h2 small { font-weight: 500; color: var(--muted); font-size: var(--t13); }
+      .htlist { margin: 6px 0 0; padding-left: 18px; } .htlist li { margin: 4px 0; }
+      .htdetails summary { cursor: pointer; color: var(--muted); font-size: var(--t13); margin-top: var(--s2); }
+      .htprog { height: 6px; border-radius: 3px; background: var(--panel-2); overflow: hidden; border: 1px solid var(--line); }
+      .htprog > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+      .htcanvas { width: 100%; height: 180px; display: block; margin-top: var(--s2); background: #070d18; border: 1px solid var(--line); border-radius: 10px; }
+      .httable { overflow-x: auto; max-height: 55vh; overflow-y: auto; margin: var(--s2) 0; }
+      .sigtable { width: 100%; border-collapse: collapse; font-size: var(--t13); }
+      .sigtable th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600; color: var(--muted); padding: 6px 4px; border-bottom: 1px solid var(--line); }
+      .sigtable td { padding: 5px 4px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
+      .sigtable td .btn.small { min-height: 30px; padding: 2px 8px; margin-right: 4px; }
+      .sigtable .mono { font-family: var(--mono); }
+      .sigtable td:first-child, .sigtable th:first-child { width: 1%; }
+      .sigtable small { color: var(--muted); }
+      .busybar { display: inline-block; width: 36px; height: 6px; margin-right: 6px; border-radius: 3px; vertical-align: middle;
+        background: linear-gradient(90deg, var(--warn) var(--p), var(--panel-2) var(--p)); border: 1px solid var(--line); }
+      #htWatch[aria-pressed="true"] { background: var(--accent); color: #fff; }
+      .htwide { grid-column: 1 / -1; } .htwide textarea { width: 100%; font: var(--t13) var(--mono); background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px; resize: vertical; }
+      .htwide label code { font-size: 11px; }
+      .sigtable tr.onair td { color: var(--ok); }
+      .sigtable td.note { white-space: normal; min-width: 220px; color: var(--muted); font-family: inherit; }
       @media (max-width: 999px) and (min-height: 501px), (max-width: 999px) and (orientation: portrait) {
         .tab.more-item { display: none; } .tab.moretab { display: flex; }
         .tab.moretab[aria-expanded="true"], body.in-more .tab.moretab { color: #fff; }
@@ -851,6 +873,7 @@
     <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
     <symbol id="i-camera" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></symbol>
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+    <symbol id="i-handheld" viewBox="0 0 24 24"><path d="M9 2v4"/><rect x="6" y="6" width="12" height="16" rx="2"/><rect x="9" y="9" width="6" height="4" rx="1"/><path d="M9 16h.01M12 16h.01M15 16h.01M9 19h.01M12 19h.01M15 19h.01"/></symbol>
     <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16.2 7.8-2.1 6.3-6.3 2.1 2.1-6.3z"/></symbol>
     <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4M11 8v6M8 11h6"/></symbol>
     <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4M8 11h6"/></symbol>
@@ -883,6 +906,7 @@
       <button class="tab" role="tab" type="button" id="tab-dt" data-tab="dt" aria-controls="pane-dt" aria-selected="false" tabindex="-1" title="DT · Directional Tracking" aria-label="DT · Directional Tracking"><svg class="i" aria-hidden="true"><use href="#i-compass"/></svg><b>DT</b><span>Direction</span></button>
       <button class="tab" role="tab" type="button" id="tab-cm" data-tab="cm" aria-controls="pane-cm" aria-selected="false" tabindex="-1" title="CM · Connect reMote (OpenWebRX, UberSDR, KiwiSDR)" aria-label="CM · Connect reMote (OpenWebRX, UberSDR, KiwiSDR)"><svg class="i" aria-hidden="true"><use href="#i-remote"/></svg><b>CM</b><span>Remote</span></button>
       <button class="tab" role="tab" type="button" id="tab-rm" data-tab="rm" aria-controls="pane-rm" aria-selected="false" tabindex="-1" title="RM · Recording/Monitoring survey" aria-label="RM · Recording/Monitoring survey"><svg class="i" aria-hidden="true"><use href="#i-gps"/></svg><b>RM</b><span>Survey</span></button>
+      <button class="tab" role="tab" type="button" id="tab-ht" data-tab="ht" aria-controls="pane-ht" aria-selected="false" tabindex="-1" title="HT · Handheld radio (UV-K58) scan tests" aria-label="HT · Handheld radio (UV-K58) scan tests"><svg class="i" aria-hidden="true"><use href="#i-handheld"/></svg><b>HT</b><span>Handheld</span></button>
       <button class="tab more-item" role="tab" type="button" id="tab-wf" data-tab="wf" aria-controls="pane-wf" aria-selected="false" tabindex="-1" title="WF · Wi-Fi Analyser" aria-label="WF · Wi-Fi Analyser"><svg class="i" aria-hidden="true"><use href="#i-wifi"/></svg><b>WF</b><span>Wi-Fi</span></button>
       <button class="tab more-item" role="tab" type="button" id="tab-bands" data-tab="bands" aria-controls="pane-rf" aria-selected="false" tabindex="-1" title="Bands · RF Tech: Wi-Fi, cellular and band tables" aria-label="Bands · RF Tech: Wi-Fi, cellular and band tables"><svg class="i" aria-hidden="true"><use href="#i-activity"/></svg><b>Bands</b><span>RF Tech</span></button>
       <button class="tab more-item" role="tab" type="button" id="tab-settings" data-tab="settings" aria-controls="pane-settings" aria-selected="false" tabindex="-1" title="Settings" aria-label="Settings"><svg class="i" aria-hidden="true"><use href="#i-settings"/></svg><b class="gear" aria-hidden="true">⚙</b><span>Settings</span></button>
@@ -1508,6 +1532,8 @@
 
       <section class="pane" id="pane-rm" role="tabpanel" aria-labelledby="tab-rm" hidden><p class="hint">Loading survey…</p></section>
 
+      <section class="pane" id="pane-ht" role="tabpanel" aria-labelledby="tab-ht" hidden><p class="hint">Loading handheld radio…</p></section>
+
       <section class="pane" id="pane-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
         <h2 class="pane-title">Settings</h2>
         <div class="grid g-split">
@@ -1871,7 +1897,7 @@
   }
   const $ = (id) => document.getElementById(id);
   // Routing table shared with monitor.js (src/apps/monitor/layout.ts): #cm, #remote→cm, #rm = survey, #rf→bands, #wifi→wf …
-  const L = window.webrxLayout || { TABS: ["sa", "mt", "dt", "cm", "rm", "wf", "bands", "settings"], MORE_TABS: ["wf", "bands", "settings"], resolveTab: (n) => n, paneIdFor: (t) => "pane-" + (t === "bands" ? "rf" : t) };
+  const L = window.webrxLayout || { TABS: ["sa", "mt", "dt", "cm", "rm", "ht", "wf", "bands", "settings"], MORE_TABS: ["wf", "bands", "settings"], resolveTab: (n) => n, paneIdFor: (t) => "pane-" + (t === "bands" ? "rf" : t) };
   const TABS = L.TABS.filter((t) => t !== "help");
   const MORE = L.MORE_TABS;
   const fix = (n) => L.resolveTab(n) || n;

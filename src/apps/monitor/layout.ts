@@ -3,7 +3,7 @@
 // state (tuned vs view, DT follow/lock, per-source memory, start-up frequency)
 // and unit badges. Pure logic; the DOM wiring lives in thesis-view.html / monitor.ts.
 
-export const TABS = ["sa", "mt", "dt", "cm", "rm", "wf", "bands", "settings", "help"] as const;
+export const TABS = ["sa", "mt", "dt", "cm", "rm", "ht", "wf", "bands", "settings", "help"] as const;
 export type Tab = (typeof TABS)[number];
 /** Tabs that live in the "More" sheet on mobile. */
 export const MORE_TABS: Tab[] = ["wf", "bands", "settings", "help"];
