@@ -26,7 +26,8 @@
     "test:survey": "node bench/run.mjs survey.test",
     "test:remote": "node bench/run.mjs remote.test",
     "test:trace": "node bench/run.mjs trace.test",
-    "test": "npm run typecheck && for t in devices compass map sampling coverage wifi df layout survey remote trace; do npm run -s test:$t || exit 1; done"
+    "test": "npm run typecheck && for t in devices compass map sampling coverage wifi df layout survey remote trace radio; do npm run -s test:$t || exit 1; done",
+    "test:radio": "node bench/run.mjs radio.test"
   },
   "devDependencies": {
     "browser-sync": "^3.0.3",

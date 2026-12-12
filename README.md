@@ -83,6 +83,20 @@ The original stand-alone `map.html` in the repository root still works and links
 
 The receiver and the monitor can't use the same SDR at the same time; each page opens it separately.
 
+### HT · Handheld radio (`src/radio/`, `src/apps/monitor/ht.ts`)
+
+A tab for a Quansheng UV-K5 family handheld (UV-K58, UV-K5 V3, UV-K1 — PY32F071 boards) on the programming cable or the radio's USB-C port, through Web Serial (Chrome/Edge on a computer, Chrome on Android).
+
+- **Connect** reads the firmware version, battery and the per-band dBm corrections, and probes which commands the firmware answers.
+- **Channels:** reads up to 1024 memory slots (V3 map: records at `0x0000`, names at `0x4000`, attributes at `0x8000`), shows tones and scan lists, exports CSV.
+- **Live:** tunes the radio to any frequency in 18–630 / 840–1300 MHz and shows its RSSI in dBm next to the SDR's level at the same frequency. *Give back to radio* restores its own frequency, LNA path and receiver state (also done on disconnect and after every scan).
+- **Scan test:** a frequency range (presets: 2 m, 70 cm, ICASA VHF talkback, marine, airband, UHF land mobile, PMR446, ISM 433, NOAA), the radio's memory channels (optionally one scan list), or the signals found last time. Measure with the radio, the SDR, or both. Busy = above a fixed dBm level or above the pass's noise floor (20th percentile) by a margin. Settle time, RSSI reads per step and extra reads on a hit are adjustable; passes can be counted or run until stopped. The SDR uses the live SA spectrum when the whole plan fits in its span, otherwise it sweeps (RTL-SDR hops, HackRF sweep mode).
+- **Results:** busy % over passes, peak radio dBm and SDR level, last heard, GPS position; adjacent steps of one signal are merged. *Listen* tunes the SDR (AM on airband, NBFM elsewhere), *Radio* tunes the handheld. In *Both* mode the median radio − SDR difference is the offset that makes the SDR read radio-referenced dBm. Export signals CSV, every step CSV, CHIRP CSV, or store the ticked signals in the radio's empty slots as **TX-locked** receive-only channels (used slots are never overwritten; switch the radio off and on to load them).
+- **Firmware:** stock F4HWN Fusion only answers memory read/write. Live tuning and RSSI need `ENABLE_EXTRA_UART_CMD` and `ENABLE_UART_RW_BK_REGS` — a Fusion build with those two flags (the "WebRx" preset in `CMakePresets.json` of armel/uv-k1-k5v3-firmware-custom; ~118.8 KB of the 120 KB slot). Before a radio scan turn Dual Watch and Battery Save off and leave the Spectrum screen.
+- Scans only receive; nothing in the tab can transmit.
+
+`npm run test:radio` runs the protocol, driver and scan engine against an emulated V3 radio (`bench/k5emu.ts`).
+
 ### Installable app (PWA)
 
 Install from the browser menu (or the Install button). All pages, the WASM core and the icons are cached for offline use, and the app has shortcuts to the Receiver, the Monitor and the Map. Once installed, it appears in Android's share sheet for CSV files and opens `.csv` files on desktop.
@@ -106,6 +120,7 @@ npm run test:df         # bearing fit, WMM declination, HackRF sweep grid/counte
 npm run test:survey     # RM survey: noise floor, squelch, chunking, worker fallback, upload queue (mock server)
 npm run test:remote     # OpenWebRX / UberSDR / KiwiSDR protocol and retry rules
 npm run test:trace      # TRACE decoders reproduce the Rust codecs byte for byte
+npm run test:radio      # UV-K5 protocol, Web Serial driver, HT scan engine (emulated radio)
 npm test                # typecheck + every suite above
 cd dsp-rs && cargo test --release
 ```

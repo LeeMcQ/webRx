@@ -11,6 +11,7 @@ import { DirectSampling, RtlDevice } from "@jtarrio/webrtlsdr/rtlsdr/rtldevice.j
 import { HackRF, HACKRF_BASEBAND_FILTERS, HACKRF_LNA_STEPS } from "../../devices/hackrf.js";
 import { SweepCounter, SweepGrid, blocksForDwell, sweepSteps, type SweepSlice } from "../../devices/sweep.js";
 import { initSurvey, type SurveyHost } from "../../survey/ui.js";
+import { initHt, type HtHost } from "./ht.js";
 import { TUNING_KEY, loadTuning, type TuningState } from "./layout.js";
 import { initPresets } from "./presets.js";
 import { ConnectedSdr, SdrKind, SdrProvider, deviceKey, setRtlAgc } from "../../devices/provider.js";
@@ -4072,6 +4073,43 @@ function bindVfo() {
   renderVfo();
 }
 
+/** Strongest bin of the live spectrum (calibrated as shown) within ±bw/2 of hz. */
+function peakAt(freqHz: number, bw: number): number {
+  const n = spec.length;
+  if (!n || !running || remote.connected || pb) return NaN;
+  const lo = cfg.freqMHz * 1e6 - cfg.sampleRate / 2;
+  if (freqHz - bw / 2 < lo || freqHz + bw / 2 > lo + cfg.sampleRate) return NaN;
+  const k0 = Math.max(0, Math.floor(((freqHz - bw / 2 - lo) / cfg.sampleRate) * n));
+  const k1 = Math.min(n - 1, Math.ceil(((freqHz + bw / 2 - lo) / cfg.sampleRate) * n));
+  let m = -Infinity;
+  for (let k = k0; k <= k1; ++k) if (spec[k] > m) m = spec[k];
+  return Number.isFinite(m) ? m : NaN;
+}
+
+const htHost: HtHost = {
+  sdrKind: () => surveyHost.deviceKind() as ReturnType<HtHost["sdrKind"]>,
+  sdrRunning: () => running && !remote.connected && !pb,
+  sdrSpan: () => (running && !remote.connected && !pb ? [cfg.freqMHz * 1e6 - cfg.sampleRate * 0.45, cfg.freqMHz * 1e6 + cfg.sampleRate * 0.45] : null),
+  sdrPeak: peakAt,
+  sdrUnits: () => (cfg.cal !== 0 ? "dBm(cal)" : "dBFS"),
+  startSweep: (r, onSlice, fft, opts) => surveyHost.startSweep(r, onSlice as any, fft, opts),
+  stopSweep: () => surveyHost.stopSweep(),
+  listen(hz, am) {
+    const mode = document.getElementById("demodMode") as HTMLSelectElement | null;
+    const want = am ? "AM" : "NBFM";
+    if (mode && shared.schemes().includes(want) && shared.cfg.scheme !== want) {
+      mode.value = want;
+      mode.dispatchEvent(new Event("change"));
+    }
+    tuneTo(hz);
+    (window as any).webrxShowTab?.("sa");
+    if (!running && device && isSdrMode()) void start();
+    else if (!device) log("Connect the SDR to listen", "wn");
+  },
+  fix: () => (gps.fix ? { lat: gps.fix.lat, lon: gps.fix.lon } : null),
+  log: (m, k) => log(m, k === "warn" ? "wn" : k === "err" ? "er" : k ?? ""),
+};
+
 // ═══════════════════════════════════════════════════════════════════
 //  Init
 // ═══════════════════════════════════════════════════════════════════
@@ -4093,6 +4131,7 @@ export function initMonitor() {
   });
   bindStartupFreq();
   initSurvey(surveyHost);
+  initHt(htHost);
   const pr = initPresets({
     show: (t) => (window as any).webrxShowTab?.(t),
     deviceKind: () => surveyHost.deviceKind(),
